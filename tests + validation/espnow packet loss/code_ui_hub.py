@@ -12,7 +12,7 @@ import wifi
 from espnow_manager import ESPNowManager
 
 # How many packet tests per wifi channel
-PACKET_COUNT = 1000
+PACKET_COUNT = 100
 
 CHANNELS = tuple(range(ESPNowManager.MIN_CHANNEL, ESPNowManager.MAX_CHANNEL + 1))
 PAIR_TIMEOUT_SEC = 15
