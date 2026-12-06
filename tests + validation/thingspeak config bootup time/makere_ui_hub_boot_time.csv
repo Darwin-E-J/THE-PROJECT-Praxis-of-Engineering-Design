@@ -1,0 +1,2 @@
+imports_s,wifi_connect_s,rtc_sync_s,thingspeak_config_s,espnow_pair_s,total_s,wifi_connected,rtc_synced,configured_macs,paired_count,all_paired,channel,paired_sensors
+0.468,0.029,0.024,0.832,3.857,5.210,True,True,1,1,True,6,28:37:2f:8c:b7:e8
