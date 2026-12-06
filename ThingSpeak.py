@@ -21,7 +21,7 @@ import json
 class ThingSpeak:
     """Client for reading from and writing to a ThingSpeak IoT channel."""
 
-    def __init__(self, rkey, wkey, cID):
+    def __init__(self, rkey, wkey, cID, session=None):
         """
         Initialize the ThingSpeak client and load channel field definitions.
 
@@ -29,17 +29,21 @@ class ThingSpeak:
             rkey: ThingSpeak channel Read API key (may be None for public channels).
             wkey: ThingSpeak channel Write API key.
             cID: Numeric or string ThingSpeak channel ID.
+            session: Optional HTTP session (e.g. ``wifi_manager.requests``) to reuse.
         """
         self.api_read = rkey
         self.api_write = wkey
         self.channel_id = cID
 
         self.BASE_URL = "https://api.thingspeak.com"
-        self._session = (
-            requests
-            if requests is not None
-            else adafruit_requests.Session(socketpool.SocketPool(wifi.radio), ssl.create_default_context())
-        )
+        if session is not None:
+            self._session = session
+        elif requests is not None:
+            self._session = requests
+        else:
+            self._session = adafruit_requests.Session(
+                socketpool.SocketPool(wifi.radio), ssl.create_default_context()
+            )
 
         # Fetch channel metadata to map configured field names to field numbers
         with self._session.get(f"{self.BASE_URL}/channels/{self.channel_id}/feeds.json?api_key={self.api_read}&results=2") as channel_fields_data:
@@ -254,8 +258,10 @@ class ThingSpeak:
             int: The ThingSpeak entry ID (0 if the write was rejected/rate-limited).
         """
         url = f"{self.BASE_URL}/update"
+        # Stringify values for CircuitPython adafruit_requests form-encoding compatibility
+        form_data = {str(k): str(v) for k, v in params.items() if v is not None}
 
-        with self._session.post(url, data=params) as response:
+        with self._session.post(url, data=form_data) as response:
             if hasattr(response, "raise_for_status"):
                 response.raise_for_status()
 
@@ -266,15 +272,31 @@ class ThingSpeak:
 
             return int(result)
 
+    def _resolve_field_key(self, field):
+        """Resolve a field number (1-8), ``'field1'``..``'field8'``, or channel field label to ``'fieldN'``."""
+        if isinstance(field, int) and not isinstance(field, bool):
+            self._validate_field_id(field)
+            return f"field{field}"
+
+        if isinstance(field, str):
+            if field in self.fields:
+                return f"field{self.fields[field]}"
+            if field.startswith("field") and field[5:].isdigit():
+                self._validate_field_id(int(field[5:]))
+                return field
+
+        raise ValueError(f"Invalid field: {field}")
+
     def write_fields(self, data):
         """
         Write one or more validated field values to the ThingSpeak channel.
 
         Args:
-            data: Dict mapping field keys present in ``self.fields`` to int/float/str values.
+            data: Dict mapping field numbers (1-8), ``'field1'``..``'field8'``,
+                or channel field names in ``self.fields`` to int/float/str values.
 
         Returns:
-            int: Created ThingSpeak entry ID (0 on failure).
+            int: Created ThingSpeak entry ID (0 on failure/rate limit).
         """
         if not isinstance(data, dict):
             raise TypeError("data must be a dictionary")
@@ -287,14 +309,12 @@ class ThingSpeak:
         }
 
         for field, value in data.items():
-
-            if field not in self.fields:
-                raise ValueError(f"Invalid field: {field}")
+            param_key = self._resolve_field_key(field)
 
             if isinstance(value, bool) or not isinstance(value, (int, float, str)):
                 raise TypeError(f"Invalid value for {field}")
 
-            params[field] = value
+            params[param_key] = value
 
         return self._write_request(params)
 

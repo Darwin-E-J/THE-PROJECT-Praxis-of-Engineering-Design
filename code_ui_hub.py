@@ -8,6 +8,7 @@ handling rotary page navigation and pushbutton on-demand air-quality refreshes.
 """
 
 import os
+import json
 import asyncio
 import board
 import rtc
@@ -62,6 +63,16 @@ ROOM_NAMES = {
 
 # ThingSpeak configuration and ESP-NOW polling/re-pairing intervals
 SENSOR_MAC_FIELD = 8             # ThingSpeak field storing registered sensor MACs
+SENSOR_NAME_FIELD = 1            # ThingSpeak field ("name") storing [mac, name] JSON list
+# Sensor measurement columns mapped across ThingSpeak fields 2-7
+THINGSPEAK_SENSOR_FIELDS = (
+    (2, "tvoc"),
+    (3, "eco2"),
+    (4, "aqi"),
+    (5, "pm1_0"),
+    (6, "pm2_5"),
+    (7, "pm10_0"),
+)
 POLL_INTERVAL_SEC = 5            # Delay between automatic sensor poll cycles
 REQUEST_REPLY_TIMEOUT_MS = 2000  # Max wait for a sensor's data packet after ACK
 MAX_MISSED_POLLS = 2             # Consecutive failed polls before dropping a peer
@@ -184,6 +195,7 @@ else:
 # Step 2: Sync onboard RTC via NTP, initialize IFTTT, and load sensor MACs from ThingSpeak
 SENSOR_MACS = []
 ifttt_client = None
+thingspeak = None
 if wifi_manager.connected:
     ui_hub.set_cloud_status("active", "Syncing NTP & ThingSpeak...")
     ui_hub.set_startup_footer("Loading sensor list from ThingSpeak...")
@@ -203,7 +215,10 @@ if wifi_manager.connected:
 
     try:
         thingspeak = ThingSpeak(
-            THINGSPEAK_READ_API_KEY, THINGSPEAK_WRITE_API_KEY, THINGSPEAK_CHANNEL_ID
+            THINGSPEAK_READ_API_KEY,
+            THINGSPEAK_WRITE_API_KEY,
+            THINGSPEAK_CHANNEL_ID,
+            session=wifi_manager.requests,
         )
         SENSOR_MACS = get_sensor_macs(thingspeak)
         print(f"Loaded sensor MACs from ThingSpeak field {SENSOR_MAC_FIELD}: {SENSOR_MACS}")
@@ -301,6 +316,49 @@ def check_and_send_alerts(mac, raw_data: dict):
             prev = _alert_history.get(key)
             if prev is not None and adafruit_ticks.ticks_diff(now_ms, prev[0]) >= ALERT_COOLDOWN_MS:
                 _alert_history.pop(key, None)
+
+
+def push_to_thingspeak(mac, raw_data: dict) -> bool:
+    """
+    Push a sensor node's identifier and readings to ThingSpeak fields 1-7:
+      field1 (name): JSON list ``[mac, sensor_name]``
+      field2: tvoc
+      field3: eco2
+      field4: aqi
+      field5: pm1_0
+      field6: pm2_5
+      field7: pm10_0
+
+    Returns:
+        bool: True if ThingSpeak accepted the update (entry ID > 0).
+    """
+    if thingspeak is None or not wifi_manager.connected:
+        return False
+
+    data = normalize_sensor_data(raw_data)
+    payload = {}
+    for field_num, key in THINGSPEAK_SENSOR_FIELDS:
+        val = data.get(key)
+        if val is not None:
+            payload[f"field{field_num}"] = val
+
+    if not payload:
+        return False
+
+    mac_str = normalize_mac(mac)
+    sensor_name = ui_hub.get_room_name(mac_str)
+    payload[f"field{SENSOR_NAME_FIELD}"] = json.dumps([mac_str, sensor_name])
+
+    try:
+        entry_id = thingspeak.write_fields(payload)
+        if entry_id > 0:
+            print(f"[+] Pushed reading from {sensor_name} ({mac_str}) to ThingSpeak (entry {entry_id})")
+            return True
+        print(f"[!] ThingSpeak rejected update for {sensor_name} ({mac_str}) (entry_id=0; check rate limit/key)")
+        return False
+    except Exception as err:
+        print(f"[!] ThingSpeak push failed for {sensor_name} ({mac_str}): {err}")
+        return False
 
 
 async def _monitor_pairing_progress(expected_count: int, stop_flag: list):
@@ -484,6 +542,7 @@ async def main():
                     print(f"Received from {espnow_manager.mac_to_str(sender_mac)}: {data}")
                     ui_hub.update_sensor(sender_mac, data)
                     check_and_send_alerts(sender_mac, data)
+                    push_to_thingspeak(sender_mac, data)
                     poll_ok = True
                 else:
                     print(f"No response from {mac_str}")

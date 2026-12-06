@@ -8,12 +8,18 @@ and labels (to avoid heap fragmentation on CircuitPython) with three views:
      plus per-room color-coded summary rows
   3. Room Detail pages (Pages 1..N): full color-coded sensor cards per room
 
-IAQ color-coding thresholds follow:
+IAQ color-coding thresholds and scoring follow:
   - TVOC (5 stages): German Federal Environmental Agency (UBA 2007),
     Bundesgesundheitsblatt 50:990-1005 (DOI: 10.1007/s00103-007-0290-y)
-  - eCO2, PM1.0, PM2.5, PM10, AQS (0-100), and comfort ranges:
+  - eCO2, PM1.0, PM2.5, PM10, comfort ranges, and Indoor Air Quality Index
+    (IAQI, 0-100): adapted from Atmotube's Indoor Air Quality Index
+    (https://atmotube.com/blog/indoor-air-quality-index-iaqi) and
     Atmotube Indoor Air Quality Standards
-    (https://atmotube.com/blog/standards-for-indoor-air-quality-iaq)
+    (https://atmotube.com/blog/standards-for-indoor-air-quality-iaq),
+    which use piecewise linear interpolation based on the U.S. EPA's
+    outdoor AQI breakpoint tables. The 0-100 scale is flipped upside down
+    here so 0 represents clean air (Good) and 100 represents severely
+    polluted air (Severe), matching the EPA AQI direction (lower = better).
 """
 
 import time
@@ -120,15 +126,23 @@ def _band_classify(value, thresholds) -> int:
 
 def _band_score(value, bounds) -> int | None:
     """
-    Map a pollutant value to an Atmotube-style 0-100 Air Quality Score:
-      Level 1 (Good):       81 - 100
-      Level 2 (Moderate):   61 - 80
+    Map a pollutant value to an inverted Atmotube-style 0-100 Indoor Air
+    Quality Index (IAQI), where 0 is cleanest and 100 is most severe:
+      Level 1 (Good):        0 - 20
+      Level 2 (Moderate):   21 - 40
       Level 3 (Poor):       41 - 60
-      Level 4 (Very Poor):  21 - 40
-      Level 5 (Severe):      0 - 20
+      Level 4 (Very Poor):  61 - 80
+      Level 5 (Severe):     81 - 100
+
+    Origin: Atmotube's Indoor Air Quality Index (IAQI)
+    (https://atmotube.com/blog/indoor-air-quality-index-iaqi) adapts the
+    U.S. EPA's outdoor AQI breakpoint tables and linear interpolation formula
+    to indoor pollutants on a 0-100 scale (originally 100 = Good, 0 = Severe).
+    This helper flips that scale upside down so 0 = Good and 100 = Severe,
+    aligning the numeric direction with the EPA outdoor AQI scale.
 
     ``bounds`` is ``(b0, b1, b2, b3, b4, b5)`` where ``b0`` is clean baseline
-    and ``b5`` is the severe cap (score 0).
+    (score 0) and ``b5`` is the severe cap (score 100).
     """
     if value is None:
         return None
@@ -139,21 +153,21 @@ def _band_score(value, bounds) -> int | None:
 
     b0, b1, b2, b3, b4, b5 = bounds
     if v <= b0:
-        return 100
+        return 0
     if v <= b1:
         frac = (v - b0) / max(b1 - b0, 1e-6)
-        return int(round(100 - frac * 19))
+        return int(round(frac * 20))
     if v <= b2:
         frac = (v - b1) / max(b2 - b1, 1e-6)
-        return int(round(80 - frac * 19))
+        return int(round(21 + frac * 19))
     if v <= b3:
         frac = (v - b2) / max(b3 - b2, 1e-6)
-        return int(round(60 - frac * 19))
+        return int(round(41 + frac * 19))
     if v <= b4:
         frac = (v - b3) / max(b4 - b3, 1e-6)
-        return int(round(40 - frac * 19))
+        return int(round(61 + frac * 19))
     frac = min((v - b4) / max(b5 - b4, 1e-6), 1.0)
-    return int(round(20 - frac * 20))
+    return int(round(81 + frac * 19))
 
 
 def classify_tvoc(tvoc_ppb) -> int:
@@ -266,9 +280,9 @@ def evaluate_sensor_iaq(data: dict) -> tuple[int, int | None, str | None]:
     Evaluate a normalized sensor payload and return ``(level, score, driver)``.
 
     The worst active pollutant (TVOC, eCO2, PM2.5, PM10, PM1.0) determines the
-    overall severity level and 0-100 score so a single pollutant spike is never
-    masked by averaging. Falls back to ENS160 ``aqi`` (1-5) if raw pollutant
-    readings are absent.
+    overall severity level and inverted 0-100 IAQI score (0 = Good, 100 = Severe)
+    so a single pollutant spike is never masked by averaging. Falls back to
+    ENS160 ``aqi`` (1-5) if raw pollutant readings are absent.
     """
     checks = (
         ("TVOC", data.get("tvoc"), classify_tvoc, (0.0, 65.0, 220.0, 660.0, 2200.0, 5500.0)),
@@ -287,16 +301,17 @@ def evaluate_sensor_iaq(data: dict) -> tuple[int, int | None, str | None]:
         if lvl == LEVEL_UNKNOWN:
             continue
         score = _band_score(val, bounds)
-        if lvl > worst_level or (lvl == worst_level and score is not None and (worst_score is None or score < worst_score)):
+        if lvl > worst_level or (lvl == worst_level and score is not None and (worst_score is None or score > worst_score)):
             worst_level = lvl
             worst_score = score
             worst_driver = name
 
     if worst_level == LEVEL_UNKNOWN:
+        "Sensor values are missing, use ENS160's 1–5 aqi directly if available"
         aqi = data.get("aqi")
         if isinstance(aqi, (int, float)) and 1 <= int(aqi) <= 5:
             worst_level = int(aqi)
-            worst_score = {1: 92, 2: 72, 3: 52, 4: 32, 5: 12}[worst_level]
+            worst_score = {1: 10, 2: 30, 3: 50, 4: 70, 5: 90}[worst_level]
             worst_driver = "AQI"
 
     return worst_level, worst_score, worst_driver
@@ -857,7 +872,7 @@ class UI_Hub:
         for entry in candidates:
             lvl = entry["level"]
             score = entry["score"]
-            if lvl > worst_level or (lvl == worst_level and score is not None and (worst_score is None or score < worst_score)):
+            if lvl > worst_level or (lvl == worst_level and score is not None and (worst_score is None or score > worst_score)):
                 worst_level = lvl
                 worst_score = score
                 worst_room = entry["name"]
